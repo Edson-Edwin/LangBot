@@ -168,6 +168,7 @@ class BoxService:
         self._runtime_max_sessions: int | None = None
         self._connector_error: str = ''
         self._reconnecting = False
+        self._usage_report_task: asyncio.Task | None = None
 
     @functools.cached_property
     def assistant(self):
@@ -212,6 +213,8 @@ class BoxService:
             self._available = True
             self._connector_error = ''
             await self._sync_runtime_max_sessions(self.workspace_limit_defaults().get('max_sessions'))
+            if getattr(self.ap, 'cloud_usage_reporter', None) is not None and self._usage_report_task is None:
+                self._usage_report_task = asyncio.create_task(self._usage_report_loop())
             self.ap.logger.info(f'LangBot Box runtime initialized: profile={self.profile.name}')
         except Exception as exc:
             from langbot_plugin.box import errors as sdk_box_errors
@@ -414,6 +417,80 @@ class BoxService:
         await self._require_validated_workspace_sandbox(execution_context)
         return execution_context
 
+    def _platform_sandbox_config(self):
+        sync_service = getattr(self.ap, 'cloud_sandbox_config_service', None)
+        if sync_service is None:
+            return None
+        getter = getattr(sync_service, 'get_config', None)
+        return getter() if callable(getter) else None
+
+    async def flush_cloud_sandbox_usage(self) -> int:
+        """Peek queued runtime usage records and report platform compute usage to Space."""
+        reporter = getattr(self.ap, 'cloud_usage_reporter', None)
+        if reporter is None or not self._available:
+            return 0
+        acked_total = 0
+        for _ in range(20):
+            records = await self.client.peek_usage_records(limit=200)
+            if not records:
+                break
+            platform_events: list[dict] = []
+            platform_ids: list[str] = []
+            discard_ids: list[str] = []
+            for rec in records:
+                event_id = str(rec.get('event_id') or '').strip()
+                if not event_id:
+                    continue
+                if rec.get('credential_source') != 'platform':
+                    discard_ids.append(event_id)
+                    continue
+                workspace_uuid = str(rec.get('workspace_uuid') or '').strip()
+                duration_seconds = int(rec.get('duration_seconds') or 0)
+                if not workspace_uuid or duration_seconds <= 0:
+                    discard_ids.append(event_id)
+                    continue
+                platform_ids.append(event_id)
+                platform_events.append(
+                    {
+                        'event_id': event_id,
+                        'workspace_uuid': workspace_uuid,
+                        'metric': 'sandbox.compute_seconds',
+                        'quantity': duration_seconds,
+                        'occurred_at': str(rec.get('ended_at') or ''),
+                        'attributes': {
+                            'credential_source': 'platform',
+                            'cpus': float(rec.get('cpus') or 1.0),
+                            'memory_mb': int(rec.get('memory_mb') or 2048),
+                            'sandbox_id': str(rec.get('sandbox_id') or ''),
+                            'session_id': str(rec.get('session_id') or ''),
+                            'template': str(rec.get('template') or ''),
+                            'window_index': int(rec.get('window_index') or 0),
+                            'started_at': str(rec.get('started_at') or ''),
+                            'ended_at': str(rec.get('ended_at') or ''),
+                        },
+                    }
+                )
+            if platform_events:
+                await reporter.report_usage_events(platform_events)
+            ack_ids = platform_ids + discard_ids
+            if ack_ids:
+                acked_total += await self.client.ack_usage_records(ack_ids)
+            if len(records) < 200:
+                break
+        return acked_total
+
+    async def _usage_report_loop(self) -> None:
+        while not self._closing:
+            try:
+                await asyncio.sleep(30)
+                if self._closing:
+                    break
+                await self.flush_cloud_sandbox_usage()
+            except asyncio.CancelledError:
+                break
+            except Exception as err:
+                self.ap.logger.warning(f'Cloud sandbox usage report failed: {err}')
+
     async def _require_validated_workspace_sandbox(
         self, execution_context: ExecutionContext, selection: WorkspaceSandboxSelection | None = None
     ) -> None:
@@ -427,6 +504,14 @@ class BoxService:
             if selection is None:
                 selection = await self.resolve_workspace_selection(execution_context)
             await self._admission.require(execution_context, credential_source=selection.credential_source)
+            if selection.credential_source == 'deployment':
+                platform_cfg = self._platform_sandbox_config()
+                if platform_cfg is not None and platform_cfg.is_ready():
+                    catalog_service = getattr(self.ap, 'cloud_model_catalog_service', None)
+                    if catalog_service is not None and hasattr(catalog_service, 'get_workspace_credits'):
+                        credits = await catalog_service.get_workspace_credits(require_workspace_uuid(execution_context))
+                        if credits is not None and credits < platform_cfg.min_balance_credits:
+                            raise BoxValidationError('Insufficient credits to start cloud sandbox')
 
     async def is_workspace_sandbox_available(self, context: TenantContext) -> bool:
         """Return tenant-specific availability for UI and tool discovery.
@@ -641,6 +726,7 @@ class BoxService:
             'max_sessions',
             'max_managed_processes',
             'backend',
+            'credential_source',
         }
         submitted_forged_fields = sorted(forged_fields.intersection(payload))
         if submitted_forged_fields:
@@ -701,7 +787,7 @@ class BoxService:
             reacquire_spec = {
                 key: value
                 for key, value in binding.spec.items()
-                if key not in ('backend', 'e2b_config', 'expected_session_generation')
+                if key not in ('backend', 'e2b_config', 'credential_source', 'expected_session_generation')
             }
             reacquire_spec['session_id'] = binding.session_id
             recreated = await self.create_session(
@@ -1406,6 +1492,13 @@ class BoxService:
         if reconnect_task is not None and reconnect_task is not asyncio.current_task():
             reconnect_task.cancel()
             await asyncio.gather(reconnect_task, return_exceptions=True)
+        usage_task = self._usage_report_task
+        self._usage_report_task = None
+        if usage_task is not None and usage_task is not asyncio.current_task():
+            usage_task.cancel()
+            await asyncio.gather(usage_task, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await self.flush_cloud_sandbox_usage()
         # The runtime may already be offline. A failed best-effort SHUTDOWN RPC
         # must not prevent us from cancelling transports and reaping children.
         with contextlib.suppress(Exception):
@@ -1553,8 +1646,12 @@ class BoxService:
                 config = MappingProxyType(model.model_dump())
                 revision = e2b['revision']
                 source = 'workspace'
-            elif str(self._deployment_e2b_config().get('api_key') or '').strip():
-                source = 'deployment'
+            else:
+                platform_cfg = self._platform_sandbox_config() if self._cloud_managed else None
+                if (platform_cfg is not None and platform_cfg.is_ready()) or str(
+                    self._deployment_e2b_config().get('api_key') or ''
+                ).strip():
+                    source = 'deployment'
         limits = {**limits, 'config': MappingProxyType(dict(limits['config']))} if limits else {}
         return WorkspaceSandboxSelection(backend, source, revision, config, MappingProxyType(limits))
 
@@ -1872,6 +1969,15 @@ class BoxService:
             options = {'refresh': refresh, 'validate_e2b_template': validate_e2b_template}
             if model is not None:
                 options['e2b_config'] = model
+            elif self._cloud_managed and (platform_cfg := self._platform_sandbox_config()) is not None and platform_cfg.is_ready():
+                from langbot_plugin.box.models import E2BConnectionConfig
+
+                options['e2b_config'] = E2BConnectionConfig(
+                    api_url=platform_cfg.api_url,
+                    sandbox_url=platform_cfg.sandbox_url,
+                    api_key=platform_cfg.api_key.get_secret_value(),
+                    template=platform_cfg.default_template or 'base',
+                )
             backends = await self.client.get_backends(**options)
             self._record_managed_process_capabilities(backends)
             backends = [dict(item, limit_capabilities=self._limit_capabilities(item)) for item in backends]
@@ -1894,7 +2000,7 @@ class BoxService:
                     session_ttl_sec = raw_ttl
             except Exception:
                 pass
-        return {
+        result = {
             'backend': saved['backend'],
             'effective_backend': effective,
             'backends': backends,
@@ -1905,6 +2011,9 @@ class BoxService:
             'limit_defaults': self.workspace_limit_defaults(session_ttl_sec=session_ttl_sec),
             'limit_caps': self.workspace_limit_caps(),
         }
+        if self._cloud_managed and (platform_cfg := self._platform_sandbox_config()) is not None:
+            result['platform_sandbox'] = platform_cfg.public_summary()
+        return result
 
     async def set_workspace_backend(
         self, context: TenantContext, backend: str, *, e2b_draft: dict | None = None, limits: dict | None = None
@@ -1947,6 +2056,26 @@ class BoxService:
             if config is not None:
                 payload['e2b_config'] = dict(config)
             payload['image'] = (config or self._deployment_e2b_config()).get('template') or 'base'
+            if selection.credential_source == 'workspace':
+                payload['credential_source'] = 'workspace'
+            elif selection.credential_source == 'deployment' and self._cloud_managed:
+                payload['credential_source'] = 'platform'
+                if config is None:
+                    platform_cfg = self._platform_sandbox_config()
+                    if platform_cfg is not None and platform_cfg.is_ready():
+                        template = platform_cfg.default_template or 'base'
+                        payload['e2b_config'] = {
+                            'api_url': platform_cfg.api_url,
+                            'sandbox_url': platform_cfg.sandbox_url,
+                            'api_key': platform_cfg.api_key.get_secret_value(),
+                            'template': template,
+                        }
+                        payload['image'] = template
+                        cpus, memory_mb = platform_cfg.normalize_fixed_ratio_resources(payload.get('cpus'))
+                        payload['cpus'] = cpus
+                        payload['memory_mb'] = memory_mb
+            else:
+                payload['credential_source'] = 'local'
         if self._cloud_managed:
             payload['session_id'] = self._admission_policy.logical_session_id
             return payload
